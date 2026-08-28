@@ -522,10 +522,24 @@
             const userMenu = document.getElementById('user-menu');
             const navEmail = document.getElementById('nav-user-email');
             const adminBtn = document.getElementById('admin-btn');
+
             if (user) {
-                authBtns.classList.add('hidden'); userMenu.classList.remove('hidden');
-                navEmail.innerText = user.email; if (user.email === 'mazzera@hot.com' || user.role === 'admin') adminBtn.classList.remove('hidden');
-            } else { authBtns.classList.remove('hidden'); userMenu.classList.add('hidden'); adminBtn.classList.add('hidden'); }
+                authBtns.classList.add('hidden');
+                userMenu.classList.remove('hidden');
+                navEmail.innerText = user.email;
+
+                // SEGURIDAD: Solo mostrar botón si es admin real
+                const isAdmin = (user.email === 'mazzera@hot.com' || user.role === 'admin');
+                if (isAdmin) {
+                    adminBtn.classList.remove('hidden');
+                } else {
+                    adminBtn.classList.add('hidden');
+                }
+            } else {
+                authBtns.classList.remove('hidden');
+                userMenu.classList.add('hidden');
+                adminBtn.classList.add('hidden');
+            }
         };
 
         // --- DASHBOARD SENIOR LOGIC ---

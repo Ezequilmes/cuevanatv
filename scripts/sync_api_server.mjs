@@ -110,6 +110,9 @@ const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const supabase = (supabaseUrl && supabaseKey) ? createClient(supabaseUrl, supabaseKey) : null;
 if (supabase) console.log("✅ Conexión con Supabase establecida correctamente.");
 
+// ENDPOINT DE PRUEBA PARA VERIFICAR CONEXIÓN
+app.get("/api/test-connection", (req, res) => res.json({ success: true, message: "Servidor Activo y Respondiendo" }));
+
 // =========================================================
 // GESTIÓN DE ERRORES Y LOGS CENTRALIZADA
 // =========================================================
@@ -190,7 +193,7 @@ const MAIN_DOMAIN = "panel.cuevanatv.store";
 const VIDEO_DOMAIN = "video.cuevanatv.store";
 
 // =========================================================
-// UTILIDAD DE NORMALIZACIÓN DE URL (FIXED: Unificada Problema 2)
+// UTILIDAD DE NORMALIZACIÓN DE URL (FIXED: Escudo para URLs Externas)
 // =========================================================
 
 /**
@@ -202,6 +205,20 @@ function cleanUrl(rawUrl, isLive = false) {
 
     const STATIC_DOMAIN = "video.cuevanatv.store";
     let processedUrl = rawUrl.replace(/\\/g, '/').trim();
+
+    // 🛡️ [NUEVO] ESCUDO PARA URLs EXTERNAS (Vimeos, Voe, etc.)
+    const isHttp = processedUrl.startsWith('http://') || processedUrl.startsWith('https://');
+    const isLocalDomain =
+        processedUrl.includes(STATIC_DOMAIN) ||
+        processedUrl.includes(MAIN_DOMAIN) ||
+        processedUrl.includes('duckdns.org') ||
+        processedUrl.includes('localhost') ||
+        processedUrl.includes('127.0.0.1');
+
+    // Si la URL es externa (no es de nuestros dominios locales), devolvemos el enlace puro
+    if (isHttp && !isLocalDomain) {
+        return processedUrl;
+    }
 
     // 1. Limpieza de URLs anidadas o dobles (Anti-Grasa)
     // Si la URL contiene nuestro dominio más de una vez o codificado, nos quedamos con el último segmento real
@@ -266,7 +283,8 @@ const normalizeSourceUrl = (raw) => {
             const host = obj.hostname.toLowerCase();
             let pathname = obj.pathname.replace(/\/+$/, '');
             if (!pathname) pathname = '/';
-            return `${obj.protocol}//${host}${pathname}`.toLowerCase();
+            // FIXED: Incluir search (query params) para evitar que canales distintos (espn vs espn2) colisionen
+            return `${obj.protocol}//${host}${pathname}${obj.search}`.toLowerCase();
         }
         return u.replace(/\/+$/, '').toLowerCase();
     } catch (e) {
@@ -417,33 +435,67 @@ app.post("/api/admin/generate-and-broadcast", async (req, res) => {
 // =========================================================
 // ENDPOINTS USERBOT: GUERRILLA MARKETING
 // =========================================================
+
+/**
+ * Helper para manejar errores de Telegram de forma centralizada
+ */
+function handleTelegramError(err, res, context) {
+    console.error(`🚫 Error en Telegram [${context}]:`, err.message);
+
+    if (err.message.includes("SESSION_REVOKED") || err.message.includes("AUTH_KEY_UNREGISTERED")) {
+        return res.status(401).json({
+            error: "La sesión de Telegram ha expirado o fue revocada. Por favor, genera una nueva TELEGRAM_STRING_SESSION.",
+            code: "SESSION_REVOKED"
+        });
+    }
+
+    if (err.message.includes("FLOOD_WAIT")) {
+        const seconds = err.message.match(/\d+/) || "un tiempo";
+        return res.status(429).json({
+            error: `Telegram está limitando las peticiones. Espera ${seconds} segundos antes de reintentar.`,
+            code: "FLOOD_WAIT"
+        });
+    }
+
+    res.status(500).json({ error: `Error en Telegram (${context}): ${err.message}` });
+}
+
 app.get("/api/telegram/search-groups", async (req, res) => {
     const { query } = req.query;
     if (!query) return res.status(400).json({ error: "Query requerida" });
     try {
+        if (!userbot.connected) await userbot.connect();
         const result = await userbot.invoke(new Api.contacts.Search({ q: query.toString(), limit: 20 }));
         const groups = result.chats
             .filter(chat => chat.className === 'Channel' || chat.className === 'Chat')
             .map(chat => ({ id: chat.id.toString(), title: chat.title, username: chat.username || null, participants: chat.participantsCount || 0 }));
         res.json({ success: true, groups });
-    } catch (error) { res.status(500).json({ error: error.message }); }
+    } catch (error) {
+        handleTelegramError(error, res, "Search Groups");
+    }
 });
 
 app.post("/api/telegram/join-group", async (req, res) => {
     const { username } = req.body;
     if (!username) return res.status(400).json({ error: "Username requerido" });
     try {
+        if (!userbot.connected) await userbot.connect();
         await userbot.invoke(new Api.channels.JoinChannel({ channel: username }));
         res.json({ success: true, message: `Unido a ${username}` });
-    } catch (error) { res.status(500).json({ error: error.message }); }
+    } catch (error) {
+        handleTelegramError(error, res, "Join Group");
+    }
 });
 
 app.get("/api/telegram/my-groups", async (req, res) => {
     try {
+        if (!userbot.connected) await userbot.connect();
         const dialogs = await userbot.getDialogs({});
         const groups = dialogs.filter(d => d.isGroup || d.isChannel).map(d => ({ id: d.id.toString(), title: d.title, username: d.entity.username || null }));
         res.json({ success: true, groups });
-    } catch (error) { res.status(500).json({ error: error.message }); }
+    } catch (error) {
+        handleTelegramError(error, res, "Get My Groups");
+    }
 });
 
 app.post("/api/telegram/guerrilla-broadcast", async (req, res) => {
@@ -453,6 +505,7 @@ app.post("/api/telegram/guerrilla-broadcast", async (req, res) => {
 
     for (const id of groupIds) {
         try {
+            if (!userbot.connected) await userbot.connect();
             if (imageUrl) {
                 await userbot.sendFile(id, { file: imageUrl, caption: message, parseMode: 'html' });
             } else {
@@ -460,7 +513,13 @@ app.post("/api/telegram/guerrilla-broadcast", async (req, res) => {
             }
             const randomDelay = Math.floor(Math.random() * (75000 - 45000 + 1) + 45000);
             await new Promise(resolve => setTimeout(resolve, randomDelay));
-        } catch (err) { console.error(`🚫 Error guerrilla a ${id}:`, err.message); }
+        } catch (err) {
+            console.error(`🚫 Error guerrilla a ${id}:`, err.message);
+            if (err.message.includes("SESSION_REVOKED") || err.message.includes("AUTH_KEY_UNREGISTERED")) {
+                console.error("🛑 Sesión de Telegram revocada. Abortando broadcast.");
+                break;
+            }
+        }
     }
 });
 
@@ -479,15 +538,24 @@ app.post("/api/admin/broadcast-image", upload.single("imagen"), async (req, res)
 
   // Ejecución en segundo plano para no bloquear el dashboard
   (async () => {
-    for (const id of ids) {
-      try {
-        await userbot.sendFile(id, { file: file.path, caption: message, parseMode: 'html' });
-        const delay = Math.floor(Math.random() * (75000 - 45000 + 1) + 45000);
-        await new Promise(r => setTimeout(r, delay));
-      } catch (err) { console.error(`🚫 Error broadcast-image a ${id}:`, err.message); }
+    try {
+        if (!userbot.connected) await userbot.connect();
+        for (const id of ids) {
+          try {
+            await userbot.sendFile(id, { file: file.path, caption: message, parseMode: 'html' });
+            const delay = Math.floor(Math.random() * (75000 - 45000 + 1) + 45000);
+            await new Promise(r => setTimeout(r, delay));
+          } catch (err) {
+            console.error(`🚫 Error broadcast-image a ${id}:`, err.message);
+            if (err.message.includes("SESSION_REVOKED") || err.message.includes("AUTH_KEY_UNREGISTERED")) break;
+          }
+        }
+    } catch (e) {
+        console.error("🚫 Error fatal en broadcast-image:", e.message);
+    } finally {
+        if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
+        console.log("✅ Broadcast de imagen finalizado y archivo temporal borrado.");
     }
-    fs.unlinkSync(file.path); // Limpieza final
-    console.log("✅ Broadcast de imagen finalizado y archivo temporal borrado.");
   })();
 });
 
@@ -558,6 +626,13 @@ app.post("/api/create-user", async (req, res) => {
 async function limpiarCanalesViejos(categoria, urlsActivas) {
     if (!supabase) return;
     try {
+        // [SAFETY]: Si la lista de URLs activas está vacía, es probable que el scraper haya fallado.
+        // No borramos nada para evitar dejar la App vacía por un error temporal.
+        if (!urlsActivas || urlsActivas.length === 0) {
+            console.warn(`⚠️ LIMPIEZA ABORTADA: No se detectaron URLs activas para '${categoria}'. Posible fallo del scraper.`);
+            return;
+        }
+
         const { data: guardados } = await supabase
             .from("titles")
             .select("id, source_page_url")
@@ -687,82 +762,286 @@ async function ejecutarSincronizacionTvLibr3() {
 }
 
 // =========================================================
-// MÓDULO: CANALES ARGENTINOS (NUEVO: TELELIBREE.COM)
+// MÓDULO: CANALES ARGENTINOS (TELE-LIBRE.BUZZ)
 // =========================================================
+
+async function extractorTeleLibre(url) {
+  let browserContext = null;
+  const m3u8Set = new Set();
+  const iframesCapturados = [];
+
+  const extStreamDetector = path.join(__dirname, "extensions", "stream-detector", "src");
+  const userDataDir = path.join(__dirname, "browser_data", "telelibre_session");
+
+  const logic = async () => {
+    console.log(`🔍 [TeleLibre] Extracción Profunda: ${url}`);
+
+    const launchArgs = [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--window-size=1280,720',
+        '--disable-blink-features=AutomationControlled'
+    ];
+
+    if (fs.existsSync(path.join(extStreamDetector, "manifest.json"))) {
+        launchArgs.push(`--disable-extensions-except=${extStreamDetector}`);
+        launchArgs.push(`--load-extension=${extStreamDetector}`);
+    }
+
+    browserContext = await chromium.launchPersistentContext(userDataDir, {
+      headless: process.env.HEADLESS === 'false' ? false : true,
+      args: launchArgs
+    });
+
+    await browserContext.addInitScript(() => {
+        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+        window.chrome = { runtime: {} };
+    });
+
+    browserContext.on('request', req => {
+      const u = req.url();
+      const isStream = (u.includes('.m3u8') || u.includes('.m3u') || u.includes('.mpd') || u.includes('master') || u.includes('playlist'));
+      if (isStream && !u.toLowerCase().includes('ads') && !u.includes('analytics')) {
+        console.log(`   🎯 [RED] Stream detectado: ${u.substring(0, 80)}...`);
+        m3u8Set.add(u);
+      }
+    });
+
+    const page = await browserContext.newPage();
+    page.on('popup', p => p.close().catch(() => {}));
+
+    await page.addInitScript(() => {
+        setInterval(() => {
+            try {
+                // 1. Capas con Z-Index masivo (el truco de tele-libre)
+                const all = document.querySelectorAll('*');
+                for (const el of all) {
+                    const style = window.getComputedStyle(el);
+                    const z = parseInt(style.zIndex);
+                    if (z > 100000 || (el.id && el.id.includes('dontfoid'))) {
+                        el.remove();
+                    }
+                }
+                // 2. Textos de engaño
+                const forbiddenText = ['instalar', 'vpn', 'extensión', 'chrome web store', 'extension', 'adblock', 'permitir', 'advertencia'];
+                const forbiddenSels = ['.overlay', '#aviso', '[id*="pop"]', '[class*="pop"]', 'iframe[src*="google"]', '.ad-unit', '.f-button'];
+
+                forbiddenSels.forEach(s => document.querySelectorAll(s).forEach(el => el.remove()));
+
+                document.querySelectorAll('div, span, a, section, button').forEach(el => {
+                    const t = el.innerText?.toLowerCase() || "";
+                    if (forbiddenText.some(word => t.includes(word)) && t.length < 100) {
+                        el.remove();
+                    }
+                });
+
+                // 3. ESCUDO ANTI-CAPAS TRANSPARENTES
+                document.querySelectorAll('div').forEach(div => {
+                    const style = window.getComputedStyle(div);
+                    const zIndex = parseInt(style.zIndex) || 0;
+                    const isInvisible = (style.opacity < 0.1 || style.backgroundColor === 'rgba(0, 0, 0, 0)' || style.visibility === 'hidden');
+                    const hasVideoElements = div.querySelector('iframe, video, object, embed');
+                    const isPlayerComponent = div.id.toLowerCase().includes('player') || div.className.toLowerCase().includes('player');
+
+                    if (zIndex > 10 && isInvisible && div.innerText.trim() === "" && !hasVideoElements && !isPlayerComponent) {
+                        div.remove();
+                    }
+                });
+            } catch(e) {}
+        }, 1000);
+    });
+
+    console.log("🌐 Cargando canal...");
+    await page.goto(url, { waitUntil: 'load', timeout: 60000 }).catch(() => console.log("   ⚠️ Carga lenta de página."));
+    await page.waitForTimeout(10000);
+
+    const getIframes = async () => {
+        const srcs = await page.evaluate(() => {
+            const forbidden = [
+                'sharethis.com', 'chatango.com', 'dtscout.com', 'crwdcntrl.net',
+                'google', 'ads', 'analytics', 'facebook', 'twitter', 'histats.com',
+                'tynt.com', 'adsco.re', 'portalfluently.com', 'sidewalkboiling.com',
+                'amazon-adsystem.com', 'liadm.com', 'doubleclick.net'
+            ];
+            return Array.from(document.querySelectorAll('iframe'))
+                .map(f => f.src)
+                .filter(s => {
+                    if (!s || !s.startsWith('http')) return false;
+                    const low = s.toLowerCase();
+                    return !forbidden.some(f => low.includes(f));
+                });
+        });
+        srcs.forEach(s => { if(!iframesCapturados.includes(s)) iframesCapturados.push(s); });
+    };
+
+    await getIframes();
+
+    if (m3u8Set.size === 0) {
+        console.log("🖱️ Activando reproductor (Secuencia Agresiva)...");
+
+        const mainIframe = page.frames().find(f => f.url().includes('embed') || f.url().includes('player'));
+        if (mainIframe) {
+            console.log("   🎯 Clic dentro de Iframe detectado...");
+            await mainIframe.click('body', { position: { x: 300, y: 200 }, force: true }).catch(() => {});
+        } else {
+            await page.mouse.click(640, 360).catch(() => {});
+        }
+
+        await page.waitForTimeout(6000);
+        await getIframes();
+
+        if (m3u8Set.size === 0) {
+            console.log("   📡 Probando selectores de servidores...");
+            const selectors = ['.btn-server', 'button', '.opcion', 'li[onclick*="player"]', 'a.btn-success', '.btn-md', '.server-item', '.play-btn'];
+            for (const sel of selectors) {
+                if (m3u8Set.size > 0) break;
+                try {
+                    const btns = await page.locator(sel).all();
+                    for (const btn of btns.slice(0, 4)) {
+                        if (m3u8Set.size > 0) break;
+                        const txt = await btn.innerText().catch(() => "");
+                        if (txt.length > 0 && txt.length < 30) {
+                            console.log(`      -> Intento: ${txt.trim()}`);
+                            await btn.click({ force: true, timeout: 5000 }).catch(() => {});
+                            await page.waitForTimeout(10000);
+                            await getIframes();
+                        }
+                    }
+                } catch(e) {}
+            }
+        }
+    }
+
+    const titleLimpio = await page.evaluate(() => {
+      const h1 = document.querySelector('h1');
+      const title = h1 ? h1.innerText.trim() : document.title.replace(/Online en VIVO.*/gi, '').trim();
+      return title.split('\n')[0].trim();
+    }).catch(() => "Canal TeleLibre");
+
+    // Prioridad: m3u8 > mpd > iframe directo
+    const streamFinal = Array.from(m3u8Set).find(u => u.includes('.m3u8')) ||
+                        Array.from(m3u8Set).find(u => u.includes('.mpd')) ||
+                        iframesCapturados.find(u => u.includes('tele-libre.buzz')) ||
+                        iframesCapturados[0] || "";
+
+    return {
+      source_page_url: url,
+      title: titleLimpio,
+      playable_url: streamFinal,
+      m3u8_links: Array.from(m3u8Set),
+      iframe_srcs: iframesCapturados,
+      is_live: true,
+      category: 'Canales Argentinos',
+      type: 'live',
+      published: true,
+      poster_url: `https://ui-avatars.com/api/?name=${encodeURIComponent(titleLimpio)}&background=000&color=fff`
+    };
+  };
+
+  try {
+    return await withTimeout(logic(), 240000, "extractorTeleLibre");
+  } catch (err) {
+    console.error(`🚫 Error en extractorTeleLibre:`, err.message);
+    return null;
+  } finally {
+    if (browserContext) await browserContext.close().catch(() => {});
+  }
+}
+
 async function scrapeCanalesArgentinos() {
-  const url = "https://telelibree.com/"; // NUEVA URL BASE
-  let browser = null;
+  const url = "https://tele-libre.buzz/";
+  const userDataDir = path.join(__dirname, "browser_data", "telelibre_home");
+  let browserContext = null;
 
   const logic = async () => {
     console.log(`[1/3] 🚀 Iniciando extractor de Canales Argentinos (TeleLibre)...`);
-    browser = await chromium.launch({
+
+    browserContext = await chromium.launchPersistentContext(userDataDir, {
         headless: process.env.HEADLESS === 'false' ? false : true,
-        args: ['--start-maximized', '--no-sandbox', '--disable-setuid-sandbox']
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--window-size=1280,720', '--disable-blink-features=AutomationControlled']
     });
-    const context = await browser.newContext({ userAgent: BROWSER_UA });
-    const page = await context.newPage();
+
+    const page = await browserContext.newPage();
 
     try {
-        console.log(`[2/3] 🌐 Navegando a: ${url}`);
-        await page.goto(url, { waitUntil: "domcontentloaded", timeout: 25000 });
-        await page.waitForTimeout(4000);
+        console.log(`[2/3] 🌐 Cargando grilla principal: ${url}`);
+        await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
+        await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight / 2));
+        await page.waitForTimeout(5000);
 
-        console.log(`[3/3] 🔍 Extrayendo catálogo de canales...`);
-        const canales = await page.evaluate(() => {
+        const listaInicial = await page.evaluate(() => {
           const results = [];
-          const enlaces = Array.from(document.querySelectorAll('a[href*="/en-vivo/"]'));
+          const links = Array.from(document.querySelectorAll('a'))
+              .filter(a => a.href && (a.href.includes('/en-vivo/') || a.href.includes('/canal/')) && !a.href.includes('tele-libre.buzz/en-vivo/$'));
 
-          enlaces.forEach(link => {
+          links.forEach(link => {
             const img = link.querySelector('img');
-            let title = "";
-
-            if (img && img.alt) {
-                title = img.alt.trim();
-            } else if (link.innerText.trim().length > 0) {
-                title = link.innerText.trim();
-            } else {
-                const parts = link.href.split('/').filter(Boolean);
-                title = parts[parts.length - 1].replace(/-/g, ' ').toUpperCase();
-            }
-
-            if (title && link.href && !link.href.includes('whatsapp') && !link.href.includes('facebook')) {
-              let rawUrl = link.href.trim();
-
-              results.push({
-                title: title,
-                source_page_url: rawUrl, // Normalizamos fuera del evaluate
-                playable_url: rawUrl,
-                is_live: true,
-                category: 'Canales Argentinos',
-                type: 'live',
-                published: true,
-                poster_url: img && img.src ? img.src : `https://ui-avatars.com/api/?name=${encodeURIComponent(title)}&background=000&color=fff`
-              });
+            const title = img?.alt?.trim() || link.innerText.trim();
+            if (title && title.length > 2 && !link.href.includes('whatsapp') && !link.href.includes('facebook')) {
+              results.push({ title: title, source_page_url: link.href.trim() });
             }
           });
           return results;
         });
 
-        // FIXED: Aplicar normalización FUERA del navegador
-        const uniqueCanales = canales.map(c => ({
-            ...c,
-            source_page_url: normalizeSourceUrl(c.source_page_url),
-            playable_url: cleanUrl(c.playable_url, true)
-        })).filter((v, i, a) => a.findIndex(t => (t.source_page_url === v.source_page_url)) === i);
-        console.log(`✅ Extracción finalizada: Encontrados ${uniqueCanales.length} Canales Argentinos.`);
-        return uniqueCanales;
+        const uniqueInitial = listaInicial.filter((v, i, a) => a.findIndex(t => t.source_page_url === v.source_page_url) === i);
+        console.log(`📊 GRILLA OBTENIDA: ${uniqueInitial.length} canales detectados.`);
+
+        if (uniqueInitial.length === 0) {
+            console.error("❌ NO SE ENCONTRARON CANALES EN LA PÁGINA PRINCIPAL.");
+            return [];
+        }
+
+        await browserContext.close();
+        browserContext = null;
+
+        console.log(`📡 Procesando con GUARDADO INMEDIATO...`);
+
+        const finalCanales = [];
+        for (const canal of uniqueInitial) {
+          try {
+            const data = await extractorTeleLibre(canal.source_page_url);
+
+            const hasStream = data && (data.playable_url.includes('.m3u8') || data.playable_url.includes('.m3u') || data.playable_url.includes('.mpd'));
+            const hasIframe = data && data.iframe_srcs && data.iframe_srcs.length > 0;
+
+            if (data && (hasStream || hasIframe)) {
+              const formatted = {
+                ...data,
+                source_page_url: normalizeSourceUrl(data.source_page_url),
+                playable_url: cleanUrl(data.playable_url, true)
+              };
+
+              if (supabase) {
+                const { error: upsertError } = await supabase.from("titles").upsert([formatted], { onConflict: "source_page_url" });
+                if (upsertError) {
+                    console.error(`   ❌ Error al guardar ${data.title}:`, upsertError.message);
+                } else {
+                    console.log(`   ✅ Canal Rescatado y Guardado: ${data.title}`);
+                }
+              }
+              finalCanales.push(formatted);
+            } else {
+              console.warn(`   ⚠️ Canal omitido por falta de stream: ${canal.title}`);
+            }
+          } catch (e) {
+            console.error(`⚠️ Error en canal ${canal.title}:`, e.message);
+          }
+          await new Promise(r => setTimeout(r, 2000));
+        }
+
+        return finalCanales;
     } finally {
-        await page.close().catch(() => {});
-        await context.close().catch(() => {});
+        if (browserContext) await browserContext.close().catch(() => {});
     }
   };
 
-  try { return await withTimeout(logic(), SCRAPER_HARD_TIMEOUT, "scrapeCanalesArgentinos"); }
-  catch (err) {
+  try {
+    return await withTimeout(logic(), 3600000, "scrapeCanalesArgentinos");
+  } catch (err) {
     await registrarError(err, "scrapeCanalesArgentinos");
-    return null;
+    return [];
   }
-  finally { if (browser) await browser.close().catch(() => {}); }
 }
 
 async function ejecutarSincronizacionCanalesArgentinos() {
@@ -789,146 +1068,211 @@ async function ejecutarSincronizacionCanalesArgentinos() {
 }
 
 // =========================================================
-// TAREA 1: EXTRACCIÓN DE AGENDA (INFALIBLE)
+// TAREA 1: EXTRACCIÓN DE AGENDA (ACTUALIZADO: CHROME/PLAYWRIGHT)
 // =========================================================
 async function scrapeAgenda() {
-  const url = "https://streamtp-golden1.click/eventos.json";
-  try {
-    console.log(`🚀 [AGENDA] Descargando JSON desde: ${url}`);
-    const response = await axios.get(url, {
-        timeout: 15000,
-        headers: { 'User-Agent': BROWSER_UA }
+  const url = "https://streamtp-golden1.click/eventos.html";
+  let browser = null;
+  const logic = async () => {
+    browser = await chromium.launch({
+        headless: process.env.HEADLESS === 'false' ? false : true,
+        args: ['--no-sandbox', '--disable-setuid-sandbox']
     });
+    const context = await browser.newContext({ userAgent: BROWSER_UA });
+    const page = await context.newPage();
 
-    const rawEvents = response.data;
-    if (!Array.isArray(rawEvents)) {
-      console.warn("⚠️ [AGENDA] Formato JSON no válido.");
-      return [];
-    }
+    console.log(`🚀 [AGENDA] Navegando con Chrome a: ${url}`);
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(e => console.warn("Página cargó lento:", e.message));
+    await page.waitForTimeout(6000); // Esperar renderizado JS pesado
 
     const uniqueMap = new Map();
 
-    rawEvents.forEach(e => {
-        const rawUrl = e.link || "";
-        if (!rawUrl || uniqueMap.has(rawUrl)) return;
+    /**
+     * EXTRACCIÓN DOM DIRECTA: Buscamos los pares de Título e Input usando proximidad (closest)
+     */
+    const eventData = await page.evaluate(() => {
+        const results = [];
+        const inputs = document.querySelectorAll('input.iframe-link');
 
-        const playableUrl = rawUrl.replace('global1.php', 'global2.php');
+        inputs.forEach(input => {
+            const container = input.closest('.event, .match-item');
+            const nameEl = container ? container.querySelector('.event-name') : null;
+            const rawUrl = input.value ? input.value.trim() : "";
 
-        let channelName = "DIRECTO";
-        if (e.status && e.status.toUpperCase() !== 'EN VIVO') {
-            channelName = e.status.toUpperCase();
-        }
-
-        let finalTitle = e.title || "Evento sin título";
-        if (channelName !== 'DIRECTO' && channelName !== 'EN VIVO') {
-            finalTitle = `${channelName} | ${finalTitle}`;
-        }
-
-        uniqueMap.set(rawUrl, {
-          title: finalTitle,
-          source_page_url: normalizeSourceUrl(rawUrl), // Normalización aplicada
-          playable_url: cleanUrl(playableUrl, true),
-          is_live: true,
-          category: 'Eventos Deportivos',
-          type: 'live',
-          published: true,
-          poster_url: `https://ui-avatars.com/api/?name=${encodeURIComponent(channelName)}&background=000&color=fff`
+            if (rawUrl && nameEl) {
+                results.push({
+                    title: nameEl.innerText.trim(),
+                    url: rawUrl
+                });
+            }
         });
+        return results;
+    }).catch(() => []);
+
+    eventData.forEach(ev => {
+        if (!uniqueMap.has(ev.url)) {
+            const cleanTitle = ev.title.replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
+            // RESCATE LÓGICA RESPALDO: Muchos reproductores solo funcionan en global2.php
+            const playableUrl = ev.url.replace('global1.php', 'global2.php');
+
+            uniqueMap.set(ev.url, {
+                title: cleanTitle,
+                source_page_url: ev.url, // Evitamos normalizeSourceUrl para no romper parámetros case-sensitive
+                playable_url: playableUrl,
+                is_live: true,
+                category: 'Eventos Deportivos',
+                type: 'live',
+                published: true,
+                poster_url: `https://ui-avatars.com/api/?name=${encodeURIComponent(cleanTitle)}&background=000&color=fff`
+            });
+        }
     });
 
-    const eventos = Array.from(uniqueMap.values());
-    console.log(`✅ [AGENDA] Encontrados ${eventos.length} eventos únicos.`);
-    return eventos;
-  } catch (err) {
-    console.error("🚫 Error en scrapeAgenda (JSON):", err.message);
+    return Array.from(uniqueMap.values());
+  };
+
+  try { return await withTimeout(logic(), 80000, "scrapeAgenda"); }
+  catch (err) {
+    console.error("🚫 Error en scrapeAgenda (Chrome):", err.message);
     return [];
+  } finally {
+    if (browser) await browser.close().catch(() => {});
   }
 }
 
 async function ejecutarSincronizacionAgenda() {
   try {
     const eventos = await scrapeAgenda();
-    if (!supabase) return { success: false, error: "Supabase no conectado." };
+    const count = (eventos && Array.isArray(eventos)) ? eventos.length : 0;
 
-    if (eventos.length > 0) {
-      console.log(`🚀 Subiendo agenda a Supabase (${eventos.length} partidos)...`);
+    if (!supabase) return { success: false, error: "Supabase no conectado.", count: 0 };
+
+    if (count > 0) {
+      console.log(`🚀 Subiendo agenda a Supabase (${count} partidos)...`);
       const { error } = await supabase.from("titles").upsert(eventos, { onConflict: "source_page_url" });
-      if (error) throw error;
+
+      if (error) {
+        console.error("🚫 Error en upsert de Agenda:", error.message);
+        return { success: false, error: error.message, count: 0 };
+      }
 
       const urlsActivas = eventos.map(e => e.source_page_url);
       await limpiarCanalesViejos("Eventos Deportivos", urlsActivas);
 
-      return { success: true, count: eventos.length };
+      return { success: true, count: count };
     } else {
       await limpiarCanalesViejos("Eventos Deportivos", []);
     }
 
     return { success: true, count: 0 };
-  } catch (err) { return { success: false, error: err.message }; }
+  } catch (err) {
+    console.error("🔥 Fallo en ejecutarSincronizacionAgenda:", err.message);
+    return { success: false, error: err.message, count: 0 };
+  }
 }
 
 // =========================================================
-// TAREA 2: EXTRACCIÓN AUTOMÁTICA DE CANALES 24/7
+// TAREA 2: CANALES 24/7 (ACTUALIZADO: CHROME/PLAYWRIGHT)
 // =========================================================
 async function scrapeCanalesRoot(urlObjetivo) {
   const baseUrl = "https://streamtp-golden1.click";
-  const url = urlObjetivo || `${baseUrl}/`;
+  const url = urlObjetivo || `${baseUrl}/index.html`;
+  let browser = null;
 
-  try {
-    console.log(`🚀 [24/7] Iniciando scraper en: ${url}`);
-    const response = await axios.get(url, {
-        timeout: 15000,
-        headers: { 'User-Agent': BROWSER_UA }
+  const logic = async () => {
+    browser = await chromium.launch({
+        headless: process.env.HEADLESS === 'false' ? false : true,
+        args: ['--no-sandbox', '--disable-setuid-sandbox']
     });
+    const context = await browser.newContext({ userAgent: BROWSER_UA });
+    const page = await context.newPage();
 
-    const html = response.data;
-    const channelsMatch = html.match(/const\s+channels\s*=\s*({[\s\S]*?});/);
+    console.log(`🚀 [24/7] Iniciando Chrome en: ${url}`);
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
+    await page.waitForTimeout(5000);
 
-    if (!channelsMatch) {
-        console.warn("⚠️ [24/7] No se encontró el objeto 'channels' en el HTML.");
-        return [];
-    }
-
-    const channelMap = {};
-    const entryRegex = /'([^']+)':\s*'([^']+)'/g;
-    let entry;
-    while ((entry = entryRegex.exec(channelsMatch[1])) !== null) {
-        channelMap[entry[1]] = entry[2].replace('streamtp-x-y-z.ws', 'streamtp-golden1.click');
-    }
-
-    const statusRes = await axios.get(`${baseUrl}/status.json`, { timeout: 10000 });
-    const statusList = Array.isArray(statusRes.data) ? statusRes.data : [];
-
+    const html = await page.content();
     const resultados = [];
-    for (const [title, rawUrl] of Object.entries(channelMap)) {
-        try {
-            const urlObj = new URL(rawUrl);
-            const streamId = urlObj.searchParams.get('stream');
-            if (!streamId) continue;
+    const seenUrls = new Set();
 
-            const canalStatus = statusList.find(s => s.Canal.toLowerCase() === streamId.toLowerCase());
-            const estaActivo = canalStatus && canalStatus.Estado === 'Activo';
+    // --- ESTRATEGIA 1: EXTRACCIÓN DESDE OBJETO JS (CHANNELS) ---
+    const channelsMatch = html.match(/(?:const|var|let)\s+channels\s*=\s*({[\s\S]*?});/);
+    if (channelsMatch) {
+        const matchContent = channelsMatch[1];
+        const entryRegex = /'([^']+)':\s*'([^']+)'/g;
+        let entry;
+        while ((entry = entryRegex.exec(matchContent)) !== null) {
+            const title = entry[1].trim();
+            let rawUrl = entry[2].trim();
+            if (!rawUrl.startsWith('http')) rawUrl = `${baseUrl}/${rawUrl.replace(/^\//, '')}`;
 
-            if (estaActivo) {
+            const normUrl = normalizeSourceUrl(rawUrl);
+            if (!seenUrls.has(normUrl)) {
+                seenUrls.add(normUrl);
                 resultados.push({
-                  title: title,
-                  source_page_url: normalizeSourceUrl(rawUrl), // Normalización aplicada
-                  playable_url: cleanUrl(rawUrl.replace('global1.php', 'global2.php'), true),
-                  is_live: true,
-                  category: 'Canales 24/7',
-                  type: 'live',
-                  published: true,
-                  poster_url: `https://ui-avatars.com/api/?name=${encodeURIComponent(title)}&background=000&color=fff`
+                    title: title,
+                    source_page_url: normUrl,
+                    playable_url: rawUrl.replace('global1.php', 'global2.php'),
+                    is_live: true,
+                    category: 'Canales 24/7',
+                    type: 'live',
+                    published: true,
+                    poster_url: `https://ui-avatars.com/api/?name=${encodeURIComponent(title)}&background=000&color=fff`
                 });
             }
-        } catch (e) { continue; }
+        }
     }
 
-    console.log(`✅ [24/7] Encontrados ${resultados.length} canales activos.`);
+    // --- ESTRATEGIA 2: FALLBACK DESDE EL DOM (LÓGICA RESPALDO) ---
+    if (resultados.length === 0) {
+        console.log("⚠️ No se detectó objeto 'channels', intentando extracción vía DOM...");
+        const domCanales = await page.evaluate(() => {
+            const res = [];
+            const blocks = Array.from(document.querySelectorAll('div.card-body, .card, div.channel-card, li, .col-md-3'));
+            blocks.forEach(bloque => {
+                const hElement = bloque.querySelector('h2, h1, h3, .channel-title, b');
+                const linkBtn = bloque.querySelector('a');
+                const text = bloque.innerText.toUpperCase();
+                const isLive = text.includes('ACTIVO') || text.includes('VIVO') || bloque.querySelector('.status-active, .green-dot');
+
+                if (hElement && linkBtn && isLive) {
+                    res.push({
+                        title: hElement.textContent.replace(/[●•]/g, '').replace(/ACTIVO|VIVO|EN VIVO/gi, '').trim(),
+                        url: linkBtn.href
+                    });
+                }
+            });
+            return res;
+        });
+
+        for (const c of domCanales) {
+            const normUrl = normalizeSourceUrl(c.url);
+            if (c.url && !seenUrls.has(normUrl) && !c.url.includes('eventos.html')) {
+                seenUrls.add(normUrl);
+                resultados.push({
+                    title: c.title,
+                    source_page_url: normUrl,
+                    playable_url: c.url.replace('global1.php', 'global2.php'),
+                    is_live: true,
+                    category: 'Canales 24/7',
+                    type: 'live',
+                    published: true,
+                    poster_url: `https://ui-avatars.com/api/?name=${encodeURIComponent(c.title)}&background=000&color=fff`
+                });
+            }
+        }
+    }
+
+    console.log(`📊 [24/7] Sincronización finalizada. Detectados: ${resultados.length} canales.`);
     return resultados;
-  } catch (err) {
-    console.error("🚫 Error en scrapeCanalesRoot (JSON):", err.message);
+  };
+
+  try { return await withTimeout(logic(), 90000, "scrapeCanalesRoot"); }
+  catch (err) {
+    console.error("🚫 Error en scrapeCanalesRoot (Chrome):", err.message);
     return [];
+  } finally {
+    if (browser) await browser.close().catch(() => {});
   }
 }
 
@@ -990,6 +1334,8 @@ async function scrapePelisPanda(url) {
         await page.waitForTimeout(3000);
 
         const metadata = await page.evaluate(() => {
+            const ogImage = document.querySelector('meta[property="og:image"]')?.getAttribute('content');
+
             const title = document.querySelector('h1.details__title, h1.details_title, .title')?.innerText.trim() || document.title;
             const paragraphs = Array.from(document.querySelectorAll('.movie_info p, .details p, #info p, article p'));
             let description = "";
@@ -998,12 +1344,20 @@ async function scrapePelisPanda(url) {
                 description = longestP.innerText.trim();
             }
             const posterImg = document.querySelector('.card__cover img, .movie_img img, .poster img, img.details_img, .wp-post-image');
-            const poster = posterImg ? posterImg.src : "";
+            const poster = ogImage || posterImg?.src || posterImg?.getAttribute('data-src') || posterImg?.getAttribute('data-lazy-src') || "";
 
-            // SENIOR FIX: Capturamos el género real para la categoría
+            // SENIOR FIX: Capturamos el género real y forzamos a tomar SOLO EL PRIMERO
             const genreElem = Array.from(document.querySelectorAll('.movie_info_item, .genres, .genre, .card__meta li, .card__content li'))
                                 .find(el => el.innerText.toLowerCase().includes('género') || el.innerText.toLowerCase().includes('genero'));
-            const category = genreElem ? genreElem.innerText.replace(/género:|genero:/i, '').trim().split(',')[0] : "Novedades";
+
+            // SENIOR FIX: Separar por Mayúsculas (ej: AcciónHistoria -> Acción)
+            let category = "Novedades";
+            if (genreElem) {
+                const text = genreElem.innerText.replace(/género:|genero:/i, '').trim();
+                // Dividimos cada vez que encontramos una Mayúscula y tomamos la primera
+                const parts = text.split(/(?=[A-ZÁÉÍÓÚÜÑ])/);
+                category = parts[0].trim();
+            }
 
             return { title, description, poster, category };
         });
@@ -1091,7 +1445,7 @@ async function scrapePelisPanda(url) {
 
 // ENDPOINT: SCRAPE Y PREVIEW DE PELIS WEB
 app.post("/api/admin/scrape-pelisweb", async (req, res) => {
-    const { url, save = false, data = null } = req.body;
+    const { url, save = false, data = null, category: overrideCategory } = req.body;
 
     // FASE 1: GESTIÓN DE DATOS (Confirmación Manual)
     if (save && data) {
@@ -1126,6 +1480,9 @@ app.post("/api/admin/scrape-pelisweb", async (req, res) => {
 
     try {
         const scrapedData = await scrapePelisPanda(url);
+
+        // PRIORIDAD: Si venimos de una categoría del explorador, forzamos esa.
+        if (overrideCategory) scrapedData.category = overrideCategory;
 
         // VALIDACIÓN CRÍTICA: Playable URL obligatoria tras scrape
         if (!scrapedData.playable_url || scrapedData.playable_url === "") {
@@ -1207,19 +1564,28 @@ async function scrapeSeriesPelisPanda(url) {
 
         // --- FASE 1: METADATOS ---
         const metadata = await page.evaluate(() => {
-            const h1 = document.querySelector('h1.details__title, h1.details_title, .details__title, .title');
+            const ogImage = document.querySelector('meta[property="og:image"]')?.getAttribute('content');
+
+            const h1 = document.querySelector('h1.details__title, h1.details_title, .details__title, .title, .movie_title');
             let title = h1 ? h1.innerText.trim() : document.title;
             title = title.replace(/\s*-\s*Pelispanda.*$/i, '').replace(/\s*\(Serie\).*$/i, '').trim();
 
-            const paragraphs = Array.from(document.querySelectorAll('.movie_info p, .details p, #info p, article p, .card__description, .overview'));
+            const paragraphs = Array.from(document.querySelectorAll('.movie_info p, .details p, #info p, article p, .card__description, .overview, .description p'));
             const description = paragraphs.length > 0 ? paragraphs.reduce((a, b) => a.innerText.length > b.innerText.length ? a : b).innerText.trim() : "";
 
-            const posterImg = document.querySelector('.card__cover img, .movie_img img, .poster img, img.details_img, .wp-post-image');
-            const poster = posterImg ? (posterImg.src || posterImg.getAttribute('data-src')) : "";
+            const posterImg = document.querySelector('.card__cover img, .movie_img img, .poster img, img.details_img, .wp-post-image, .attachment-post-thumbnail');
+            const poster = ogImage || posterImg?.src || posterImg?.getAttribute('data-src') || posterImg?.getAttribute('data-lazy-src') || "";
 
             const genreElem = Array.from(document.querySelectorAll('.movie_info_item, .genres, .genre, .card__meta li, .card__content li'))
                                 .find(el => el.innerText.toLowerCase().includes('género') || el.innerText.toLowerCase().includes('genero'));
-            const category = genreElem ? genreElem.innerText.replace(/género:|genero:/i, '').trim().split(',')[0].trim() : "Series Web";
+
+            // SENIOR FIX: Separar por Mayúsculas (ej: AcciónHistoria -> Acción)
+            let category = "Series Web";
+            if (genreElem) {
+                const text = genreElem.innerText.replace(/género:|genero:/i, '').trim();
+                const parts = text.split(/(?=[A-ZÁÉÍÓÚÜÑ])/);
+                category = parts[0].trim();
+            }
 
             return { title, description, poster, category };
         });
@@ -1244,7 +1610,7 @@ async function scrapeSeriesPelisPanda(url) {
                     const epNum = parseInt(match[2]);
                     const absUrl = href.startsWith('http') ? href : (BASE + (href.startsWith('/') ? '' : '/') + href);
 
-                    // Prevención de duplicados (A veces la tabla lista múltiples calidades para el mismo episodio)
+                    // Evitar duplicados (mismo S y E)
                     const exists = results.find(r => r.season === seasonNum && r.episode === epNum);
                     if (!exists) {
                         results.push({ season: seasonNum, episode: epNum, episode_url: absUrl });
@@ -1254,68 +1620,50 @@ async function scrapeSeriesPelisPanda(url) {
             return results.sort((a, b) => (a.season - b.season) || (a.episode - b.episode));
         });
 
-        console.log(`[SERIESWEB] 📊 Capítulos únicos detectados en la tabla: ${rawEpisodes.length}`);
+        console.log(`[SERIESWEB] 📊 Capítulos detectados en tabla: ${rawEpisodes.length}`);
 
-        if (rawEpisodes.length === 0) {
-            console.warn("[SERIESWEB] ⚠️ No se detectaron capítulos en la tabla. Verificando estructura...");
-        }
-
-        // --- FASE 3: EXTRACCIÓN DE IFRAMES EN PARALELO (MÚLTIPLES PESTAÑAS SIMULTÁNEAS) ---
+        // --- FASE 3: EXTRACCIÓN DE IFRAMES (PROCESAMIENTO SECUENCIAL SEGURO) ---
         const finalEpisodes = [];
-        const BATCH_SIZE = 4; // Procesamos 4 episodios a la vez para no colapsar la RAM
 
-        for (let i = 0; i < rawEpisodes.length; i += BATCH_SIZE) {
-            const batch = rawEpisodes.slice(i, i + BATCH_SIZE);
-            console.log(`[SERIESWEB] 🔗 Escaneando IFrames: Capítulos ${i + 1} al ${i + batch.length} de ${rawEpisodes.length}...`);
+        for (const ep of rawEpisodes) {
+            console.log(`[SERIESWEB] 🔗 Procesando Cap S${ep.season}E${ep.episode} (${rawEpisodes.indexOf(ep) + 1}/${rawEpisodes.length})...`);
 
-            const batchPromises = batch.map(async (ep) => {
-                const epPage = await context.newPage();
-                try {
-                    await epPage.route('**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2}', route => route.abort()).catch(() => {});
-                    await epPage.route('**/*ads*', route => route.abort()).catch(() => {}); // Bloqueo de anuncios
+            const epPage = await context.newPage();
+            try {
+                // Bloqueo selectivo de recursos para velocidad
+                await epPage.route('**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2}', route => route.abort()).catch(() => {});
 
-                    // Entramos directo al enlace exacto del episodio (ej: /player/1/1)
-                    await epPage.goto(ep.episode_url, { waitUntil: 'domcontentloaded', timeout: 35000 });
+                await epPage.goto(ep.episode_url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+
+                // Espera estratégica para que el reproductor se inyecte
+                await epPage.waitForTimeout(8000);
+
+                // Intentar disparar el player si no carga solo
+                const playBtn = await epPage.locator('button.btn-play, .play-btn, .vjs-big-play-button, .server_item').first();
+                if (await playBtn.count() > 0) {
+                    await playBtn.click({ force: true }).catch(() => {});
                     await epPage.waitForTimeout(3000);
-
-                    // 1. Buscamos el botón de servidor o damos clic en el centro para despertar el iframe
-                    const serverBtn = await epPage.locator('.server_item, .opt-reproductor, .btn-server, a[data-type="server"]').first();
-                    if (await serverBtn.count() > 0) {
-                        await serverBtn.click({ force: true }).catch(() => {});
-                        await epPage.waitForTimeout(2000);
-                    } else {
-                        const playBtn = await epPage.locator('button.btn-play, .play-btn, .vjs-big-play-button').first();
-                        if (await playBtn.count() > 0) {
-                            await playBtn.click({ force: true }).catch(() => {});
-                        } else {
-                            await epPage.mouse.click(640, 360).catch(() => {});
-                        }
-                        await epPage.waitForTimeout(2000);
-                    }
-
-                    // 2. Extraer los iframes filtrando publicidad
-                    const iframes = await epPage.$$eval('iframe', els => els.map(el => el.src));
-                    const blacklist = ['ads', 'google', 'doubleclick', 'analytics', 'facebook', 'twitter', 'pop', 'histats', 'beacon'];
-                    const playable = iframes.find(src => src && src.startsWith('http') && !blacklist.some(b => src.toLowerCase().includes(b))) || "";
-
-                    if (playable) {
-                        console.log(`[SERIESWEB] 🎯 Cap S${ep.season}E${ep.episode} OK.`);
-                    } else {
-                        console.warn(`[SERIESWEB] ⚠️ Sin iframe para Cap S${ep.season}E${ep.episode}`);
-                    }
-
-                    return { ...ep, playable_url: playable };
-                } catch (err) {
-                    console.warn(`[SERIESWEB] ❌ Error en Cap S${ep.season}E${ep.episode}: ${err.message}`);
-                    return { ...ep, playable_url: "" };
-                } finally {
-                    await epPage.close().catch(() => {});
                 }
-            });
 
-            // Esperar que las 4 pestañas terminen antes de abrir las siguientes 4
-            const results = await Promise.all(batchPromises);
-            finalEpisodes.push(...results);
+                // Capturar el Iframe real ignorando anuncios
+                const iframes = await epPage.$$eval('iframe', els => els.map(el => el.src));
+                const blacklist = ['ads', 'google', 'facebook', 'pop', 'histats', 'analytics', 'beacon'];
+                const playable = iframes.find(src => src && src.startsWith('http') && !blacklist.some(b => src.toLowerCase().includes(b))) || "";
+
+                if (playable) {
+                    console.log(`   🎯 Iframe OK`);
+                    finalEpisodes.push({ ...ep, playable_url: playable });
+                } else {
+                    console.warn(`   ⚠️ Sin video para este capítulo`);
+                }
+            } catch (err) {
+                console.error(`   ❌ Error: ${err.message}`);
+            } finally {
+                await epPage.close().catch(() => {});
+            }
+
+            // Pausa entre capítulos para no ser detectados como bot
+            await new Promise(r => setTimeout(r, 2000));
         }
 
         return { ...metadata, source_page_url: url, episodes: finalEpisodes };
@@ -1330,7 +1678,71 @@ async function scrapeSeriesPelisPanda(url) {
     }
 }
 
-// =========================================================
+// Endpoint restaurado para compatibilidad con el panel admin (Usando Motor V7)
+app.post("/api/admin/scrape-seriesweb", async (req, res) => {
+    const { url, save = true, category: overrideCategory } = req.body;
+    if (!url) return res.status(400).json({ error: "URL de la serie requerida" });
+
+    try {
+        const data = await scrapeSeriesPelisPanda(url);
+
+        // PRIORIDAD: Si venimos de una categoría del explorador, forzamos esa.
+        if (overrideCategory) data.category = overrideCategory;
+
+        const validEpisodes = data.episodes.filter(ep => ep.playable_url && ep.playable_url !== "");
+
+        if (save && supabase) {
+            // 🛑 VALIDACIÓN CRÍTICA: No publicar si no hay capítulos con video
+            if (validEpisodes.length === 0) {
+                console.warn(`⚠️ [DB] Saltando serie "${data.title}" por falta de capítulos válidos.`);
+                return res.status(400).json({
+                    success: false,
+                    error: "No se encontraron capítulos reproducibles para esta serie. No se ha publicado."
+                });
+            }
+
+            console.log(`🚀 [DB] Guardando Serie en Supabase: ${data.title}`);
+
+            const { data: titleRecord, error: titleError } = await supabase.from("titles").upsert({
+                title: data.title,
+                description: data.description,
+                poster_url: data.poster_url,
+                source_page_url: data.source_page_url,
+                type: 'Series Web', // 👈 CORRECCIÓN: Siempre Series Web
+                category: data.category || 'Series Web',
+                published: true
+            }, { onConflict: "source_page_url" }).select().single();
+
+            if (titleError) throw titleError;
+
+            const serversPayload = validEpisodes.map(ep => ({
+                title_id: titleRecord.id,
+                name: `Capítulo ${ep.episode}`,
+                playable_url: ep.playable_url,
+                season_number: ep.season,
+                episode_number: ep.episode
+            }));
+
+            const { error: serverError } = await supabase.from("servers").upsert(serversPayload, {
+                onConflict: 'title_id,season_number,episode_number'
+            });
+
+            if (serverError) throw serverError;
+        }
+
+        res.json({
+            success: true,
+            title: data.title,
+            episodes_total: data.episodes.length,
+            episodes_valid: validEpisodes.length,
+            saved: save
+        });
+    } catch (err) {
+        console.error(`🚫 Error en endpoint scrape-seriesweb:`, err.message);
+        res.status(500).json({ success: false, error: "El scraper falló.", details: err.message });
+    }
+});
+
 // MÓDULO: FLUJO DE BORRADOR DE SERIES (DRAFT WORKFLOW)
 // =========================================================
 
@@ -1358,7 +1770,11 @@ app.post("/api/admin/draft-series-metadata", async (req, res) => {
 
             const genreElem = Array.from(document.querySelectorAll('.movie_info_item, .genres, .genre, .card__meta li'))
                                 .find(el => el.innerText.toLowerCase().includes('género') || el.innerText.toLowerCase().includes('genero'));
-            const category = genreElem ? genreElem.innerText.replace(/género:|genero:/i, '').trim().split(',')[0].trim() : "Series Web";
+            let category = "Series Web";
+            if (genreElem) {
+                const firstA = genreElem.querySelector('a');
+                category = firstA ? firstA.innerText.trim() : genreElem.innerText.replace(/género:|genero:/i, '').split(',')[0].trim();
+            }
 
             return { title, description, poster_url, category };
         });
@@ -1421,6 +1837,12 @@ app.post("/api/admin/publish-series-draft", async (req, res) => {
     if (!supabase) return res.status(500).json({ error: "Supabase no conectado" });
 
     try {
+        const validEpisodes = (episodes || []).filter(ep => ep.playable_url && ep.playable_url !== "");
+
+        if (validEpisodes.length === 0) {
+            return res.status(400).json({ error: "No hay capítulos válidos con video para publicar." });
+        }
+
         console.log(`🚀 [DRAFT] Publicando serie: ${title}`);
 
         // A. Upsert Title
@@ -1434,27 +1856,26 @@ app.post("/api/admin/publish-series-draft", async (req, res) => {
         if (titleError) throw titleError;
 
         // B. Upsert Episodes
-        if (episodes && episodes.length > 0) {
-            const serversPayload = episodes.map(ep => ({
-                title_id: titleRecord.id,
-                name: `Capítulo ${ep.episode}`,
-                playable_url: ep.playable_url,
-                season_number: ep.season,
-                episode_number: ep.episode
-            }));
+        const serversPayload = validEpisodes.map(ep => ({
+            title_id: titleRecord.id,
+            name: `Capítulo ${ep.episode}`,
+            playable_url: ep.playable_url,
+            season_number: ep.season,
+            episode_number: ep.episode
+        }));
 
-            const { error: serverError } = await supabase.from("servers").upsert(serversPayload, {
-                onConflict: 'title_id,season_number,episode_number'
-            });
+        const { error: serverError } = await supabase.from("servers").upsert(serversPayload, {
+            onConflict: 'title_id,season_number,episode_number'
+        });
 
-            if (serverError) throw serverError;
-        }
+        if (serverError) throw serverError;
 
         res.json({ success: true, message: "Serie publicada con éxito" });
     } catch (err) {
         res.status(500).json({ error: "Error al publicar", details: err.message });
     }
 });
+
 // =========================================================
 // TAREA 3: SCRAPEO PROFUNDO (ROUTER PRINCIPAL)
 // =========================================================
@@ -1511,6 +1932,100 @@ async function scrapeData(url) {
     if (browser) await browser.close().catch(() => {});
   }
 }
+
+// =========================================================
+// MÓDULO: GESTIÓN DE NOTICIAS Y ANUNCIOS
+// =========================================================
+
+// 1. Obtener noticias activas (Para la APK)
+app.get("/api/news", async (req, res) => {
+    try {
+        if (!supabase) return res.status(500).json({ error: "Supabase no conectado" });
+        const { data, error } = await supabase
+            .from('news')
+            .select('*')
+            .eq('active', true)
+            .order('created_at', { ascending: false });
+
+        if (error) throw error;
+        res.json(data);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// 2. Obtener todas (Para el Panel Admin)
+app.get("/api/admin/news", async (req, res) => {
+    try {
+        if (!supabase) return res.status(500).json({ error: "Supabase no conectado" });
+        const { data, error } = await supabase
+            .from('news')
+            .select('*')
+            .order('created_at', { ascending: false });
+
+        if (error) throw error;
+        res.json(data);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// 3. Crear noticia
+app.post("/api/admin/news", async (req, res) => {
+    const { title, description, image_url } = req.body;
+    try {
+        if (!supabase) return res.status(500).json({ error: "Supabase no conectado" });
+        const { data, error } = await supabase
+            .from('news')
+            .insert([{
+                title,
+                description,
+                image_url,
+                active: true,
+                created_at: new Date().toISOString()
+            }]);
+
+        if (error) throw error;
+        res.json({ success: true, data });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// 4. Actualizar estado/datos
+app.put("/api/admin/news/:id", async (req, res) => {
+    const { id } = req.params;
+    const updates = req.body;
+    try {
+        if (!supabase) return res.status(500).json({ error: "Supabase no conectado" });
+        const { error } = await supabase
+            .from('news')
+            .update(updates)
+            .eq('id', id);
+
+        if (error) throw error;
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// 5. Eliminar noticia
+app.delete("/api/admin/news/:id", async (req, res) => {
+    const { id } = req.params;
+    try {
+        if (!supabase) return res.status(500).json({ error: "Supabase no conectado" });
+        const { error } = await supabase
+            .from('news')
+            .delete()
+            .eq('id', id);
+
+        if (error) throw error;
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
 
 // =========================================================
 // ENDPOINTS DE LA API GENERAL
@@ -1570,14 +2085,29 @@ app.post("/api/get-feed", async (req, res) => {
         }]);
     }
 
-    // 1. Obtenemos todos los títulos publicados
-    const { data: titles, error: titleError } = await supabase
-      .from("titles")
-      .select("id, title, description, poster_url, source_page_url, category, type, is_live, playable_url")
-      .eq("published", true)
-      .order("title", { ascending: true });
+    // 1. Obtenemos todos los títulos publicados (con paginación para evitar el límite de 1000)
+    let titles = [];
+    let page = 0;
+    const pageSize = 1000;
+    let hasMore = true;
 
-    if (titleError) throw titleError;
+    while (hasMore) {
+        const { data, error } = await supabase
+          .from("titles")
+          .select("id, title, description, poster_url, source_page_url, category, type, is_live, playable_url")
+          .eq("published", true)
+          .order("title", { ascending: true })
+          .range(page * pageSize, (page + 1) * pageSize - 1);
+
+        if (error) throw error;
+        if (data.length === 0) {
+            hasMore = false;
+        } else {
+            titles = [...titles, ...data];
+            page++;
+            if (data.length < pageSize) hasMore = false;
+        }
+    }
 
     // 2. Obtenemos todos los servidores/capítulos para poder agruparlos
     const { data: allServers, error: serverError } = await supabase
@@ -1598,7 +2128,7 @@ app.post("/api/get-feed", async (req, res) => {
       const episodesRaw = allServers.filter(s => s.title_id === title.id);
 
       // LÓGICA DE DETECCIÓN DEFINITIVA: Si tiene servidores asociados O es marcado como serie, es serie.
-      const isActuallySeries = title.type === 'series' || episodesRaw.length > 1;
+      const isActuallySeries = title.type === 'series' || title.type === 'Series Web' || episodesRaw.length > 1;
 
       if (isActuallySeries) {
         // FILTRADO SENIOR ANTI-DUPLICADOS: Agrupamos por temporada y episodio
@@ -1629,15 +2159,20 @@ app.post("/api/get-feed", async (req, res) => {
 
         return {
           ...cleanedTitle,
-          type: 'series', // Forzamos tipo para el APK
+          type: title.type === 'Series Web' ? 'Series Web' : 'series',
           episodes: sortedEpisodes
         };
       }
 
       // Si no es serie, es película o live
+      let finalType = title.type;
+      if (finalType !== 'live' && finalType !== 'Pelis Web') {
+          finalType = 'movie';
+      }
+
       return {
           ...cleanedTitle,
-          type: title.type === 'live' ? 'live' : 'movie'
+          type: finalType
       };
     });
 
@@ -1794,7 +2329,23 @@ app.post("/api/reset-and-sync-series", async (req, res) => {
 });
 
 app.post("/api/sync-agenda", async (req, res) => {
-  try { res.json(await ejecutarSincronizacionAgenda()); } catch (err) { res.status(500).json({ error: err.message }); }
+  try {
+    console.log("📥 [API] Petición Sincronizar Agenda recibida.");
+    const result = await ejecutarSincronizacionAgenda();
+
+    // Verificación de integridad de la respuesta para el Frontend
+    const safeResponse = {
+        success: result && result.success === true,
+        count: (result && typeof result.count === 'number') ? result.count : 0,
+        error: (result && result.error) ? result.error : null
+    };
+
+    console.log("📤 [API] Enviando respuesta blindada:", JSON.stringify(safeResponse));
+    res.json(safeResponse);
+  } catch (err) {
+    console.error("🚫 [API] Fallo catastrófico en Endpoint Agenda:", err.message);
+    res.status(500).json({ success: false, error: err.message, count: 0 });
+  }
 });
 
 app.post("/api/sync-channels-247", async (req, res) => {
@@ -1981,45 +2532,64 @@ app.post("/api/instagram/publish", upload.single("image"), async (req, res) => {
 });
 
 /**
- * NUEVO: Publicar en Instagram desde una URL (para portadas existentes)
+ * FUNCIÓN AUXILIAR: Descargar imagen desde URL para Instagram
+ */
+async function descargarImagenTemporal(imageUrl, targetPath) {
+    console.log(`📸 Descargando imagen: ${imageUrl}`);
+    const response = await axios({
+        method: 'get',
+        url: imageUrl,
+        responseType: 'arraybuffer',
+        headers: { 'User-Agent': BROWSER_UA }
+    });
+    fs.writeFileSync(targetPath, response.data);
+    console.log(`✅ Guardada en: ${targetPath}`);
+}
+
+/**
+ * PUBLICAR REEL (Desde URL de video)
+ */
+app.post("/api/instagram/publish-reel", async (req, res) => {
+    const { videoUrl, caption, ig_user, ig_pass } = req.body;
+    try {
+        console.log(`🎬 Publicando REEL: ${videoUrl}`);
+        const pythonRes = await axios.post("http://127.0.0.1:5000/publicar", {
+            video_file: videoUrl,
+            caption: caption || '¡Nuevo Reel disponible!',
+            ig_user: ig_user || 'cuevanatvarg',
+            ig_pass: ig_pass || 'Amarilla34339356'
+        });
+        res.json(pythonRes.data);
+    } catch (err) {
+        console.error("❌ Fallo en Reels:", err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * PUBLICAR STORY (Desde URL de Imagen)
  */
 app.post("/api/instagram/publish-url", async (req, res) => {
     const { imageUrl, caption, ig_user, ig_pass } = req.body;
-
-    if (!imageUrl) return res.status(400).json({ error: "URL de imagen requerida" });
+    if (!imageUrl) return res.status(400).json({ error: "URL requerida" });
 
     const pythonStaticDir = "C:/Users/Admin/Pictures/cuevana/static";
-    const tempFileName = `temp_poster_${Date.now()}.jpg`;
+    const tempFileName = `temp_story_${Date.now()}.jpg`;
     const tempFilePath = path.join(pythonStaticDir, tempFileName);
 
     try {
-        console.log(`📲 Descargando imagen desde URL para Instagram: ${imageUrl}`);
-        const response = await fetch(imageUrl);
-        if (!response.ok) throw new Error("No se pudo descargar la imagen de la URL proporcionada.");
+        await descargarImagenTemporal(imageUrl, tempFilePath);
 
-        const arrayBuffer = await response.arrayBuffer();
-        const buffer = Buffer.from(arrayBuffer);
-        fs.writeFileSync(tempFilePath, buffer);
-
-        const pythonRes = await fetch("http://localhost:5000/publicar_historia", {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                video_file: tempFileName,
-                caption: caption || '¡Mira esto en CuevanaTV!',
-                ig_user: ig_user || 'cuevanatvarg',
-                ig_pass: ig_pass || 'Amarilla34339356'
-            })
+        const pythonRes = await axios.post("http://127.0.0.1:5000/publicar_historia", {
+            video_file: tempFileName,
+            caption: caption || '¡Mira esto en CuevanaTV!',
+            ig_user: ig_user || 'cuevanatvarg',
+            ig_pass: ig_pass || 'Amarilla34339356'
         });
 
-        const result = await pythonRes.json();
-        if (pythonRes.ok) {
-            res.json(result);
-        } else {
-            throw new Error(result.log || "Fallo en el motor de Instagram.");
-        }
+        res.json(pythonRes.data);
     } catch (err) {
-        await registrarError(err, "POST /api/instagram/publish-url");
+        console.error("❌ Fallo en Story:", err.message);
         res.status(500).json({ error: err.message });
     }
 });
@@ -2311,8 +2881,7 @@ async function fetchTMDBMetadata(query, type = 'movie') {
     }
 
     try {
-        // [FIX SENIOR] Normalización inteligente: Cualquier cosa que diga 'series' se busca como TV
-        const searchType = (type && type.toLowerCase().includes('series')) ? 'tv' : 'movie';
+        const searchType = type === 'series' ? 'tv' : 'movie';
         console.log(`🎬 TMDB: Buscando ${searchType} -> "${query}"`);
 
         const searchRes = await axios.get(`https://api.themoviedb.org/3/search/${searchType}`, {
@@ -2376,11 +2945,7 @@ app.post("/api/admin/tmdb-refresh", async (req, res) => {
 app.post("/api/admin/tmdb-bulk-refresh", async (req, res) => {
     try {
         console.log("🚀 TMDB: Iniciando refresco masivo de metadatos...");
-        // [FIX SENIOR] Filtro robusto: Buscamos títulos que tengan poster NULL o vacío
-        const { data: titles } = await supabase.from('titles')
-            .select('id, title, type')
-            .neq('type', 'live')
-            .or('poster_url.is.null,poster_url.eq.""');
+        const { data: titles } = await supabase.from('titles').select('id, title, type').neq('type', 'live').is('poster_url', '');
 
         let count = 0;
         for (const t of (titles || [])) {
@@ -2543,94 +3108,6 @@ app.post("/api/whatsapp/send", async (req, res) => {
     }
 });
 
-// =========================================================
-// MÓDULO: GESTIÓN DE NOTICIAS Y ANUNCIOS
-// =========================================================
-
-// 1. Obtener noticias activas (Para la APK)
-app.get("/api/news", async (req, res) => {
-    try {
-        if (!supabase) return res.status(500).json({ error: "Supabase no conectado" });
-        const { data, error } = await supabase
-            .from('app_news')
-            .select('*')
-            .eq('active', true)
-            .order('created_at', { ascending: false });
-
-        if (error) throw error;
-        res.json(data);
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// 2. Obtener todas las noticias (Para el Panel Admin)
-app.get("/api/admin/news", async (req, res) => {
-    try {
-        if (!supabase) return res.status(500).json({ error: "Supabase no conectado" });
-        const { data, error } = await supabase
-            .from('app_news')
-            .select('*')
-            .order('created_at', { ascending: false });
-
-        if (error) throw error;
-        res.json(data);
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// 3. Crear noticia
-app.post("/api/admin/news", async (req, res) => {
-    const { title, description, image_url } = req.body;
-    try {
-        if (!supabase) return res.status(500).json({ error: "Supabase no conectado" });
-        const { data, error } = await supabase
-            .from('app_news')
-            .insert([{ title, description, image_url, active: true }]);
-
-        if (error) throw error;
-        res.json({ success: true, data });
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// 4. Actualizar estado/datos
-app.put("/api/admin/news/:id", async (req, res) => {
-    const { id } = req.params;
-    const updates = req.body;
-    try {
-        if (!supabase) return res.status(500).json({ error: "Supabase no conectado" });
-        const { error } = await supabase
-            .from('app_news')
-            .update(updates)
-            .eq('id', id);
-
-        if (error) throw error;
-        res.json({ success: true });
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// 5. Eliminar noticia
-app.delete("/api/admin/news/:id", async (req, res) => {
-    const { id } = req.params;
-    try {
-        if (!supabase) return res.status(500).json({ error: "Supabase no conectado" });
-        const { error } = await supabase
-            .from('app_news')
-            .delete()
-            .eq('id', id);
-
-        if (error) throw error;
-        res.json({ success: true });
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
 const PORT = process.env.PORT || 8787;
 // =========================================================
 // ENDPOINT: ESTADO DEL SISTEMA (HEARTBEAT)
@@ -2670,10 +3147,21 @@ app.get("/api/admin/health", async (req, res) => {
             }
         };
 
-        const [apiPort, caddyPort, tunnelInfo] = await Promise.all([
+        const checkTelegram = async () => {
+            try {
+                if (!userbot.connected) return { status: "disconnected" };
+                const authorized = await userbot.isUserAuthorized().catch(() => false);
+                return { status: authorized ? "online" : "revoked" };
+            } catch (e) {
+                return { status: "error", message: e.message };
+            }
+        };
+
+        const [apiPort, caddyPort, tunnelInfo, telegramInfo] = await Promise.all([
             checkPort(PORT),
             checkPort(80),
-            checkTunnel()
+            checkTunnel(),
+            checkTelegram()
         ]);
 
         // Verificamos el estado de los discos locales (BASE_PATHS)
@@ -2682,19 +3170,30 @@ app.get("/api/admin/health", async (req, res) => {
             status: fs.existsSync(p) ? "online" : "offline"
         }));
 
-        const { data: titleCount } = await supabase.from('titles').select('id', { count: 'exact', head: true });
+        const { count: titleCount } = await supabase.from('titles').select('id', { count: 'exact', head: true });
+        const { count: logCount } = await supabase.from('system_logs').select('id', { count: 'exact', head: true });
 
         res.json({
             ecosystem: "Cloudflare Professional",
-            status: (tunnelInfo.status === "online" && disksStatus.every(d => d.status === "online")) ? "healthy" : "degraded",
+            status: (tunnelInfo.status === "online" && telegramInfo.status === "online" && disksStatus.every(d => d.status === "online")) ? "online" : "degraded",
             infrastructure: {
                 api_local: apiPort ? "running" : "down",
                 video_server: caddyPort ? "running" : "down",
                 cloudflare_tunnel: tunnelInfo,
+                telegram_userbot: telegramInfo,
                 local_disks: disksStatus
             },
+            database: supabase ? "connected" : "offline",
+            env: {
+                port: PORT,
+                headless: process.env.HEADLESS || "true"
+            },
+            config: {
+                cronAgenda: cronAgendaInterval
+            },
             stats: {
-                titles: titleCount || 0
+                titles: titleCount || 0,
+                logs: logCount || 0
             },
             timestamp: new Date().toISOString()
         });
@@ -2886,21 +3385,217 @@ app.get("/api/admin/get-apk-version", async (req, res) => {
 app.get("/api/admin/get-posters", async (req, res) => {
     if (!supabase) return res.status(500).json({ error: "Supabase no conectado." });
     try {
-        // FIXED PROBLEMA 4: Filtro corregido para excluir SOLO contenido en vivo (soporta NULL)
+        // Filtro simplificado y robusto
         const { data, error } = await supabase
             .from("titles")
             .select("id, title, poster_url, category, type, is_live")
             .eq("published", true)
-            .not("type", "eq", "live")
-            .or("is_live.is.null,is_live.eq.false")
-            .not("poster_url", "is", null)
-            .neq("poster_url", "")
+            .neq("type", "live")
             .order("created_at", { ascending: false });
 
         if (error) throw error;
-        res.json(data);
+
+        // Filtrado manual para mayor seguridad y evitar errores de sintaxis en Supabase JS
+        const filtered = (data || []).filter(item =>
+            item.poster_url &&
+            item.poster_url !== "" &&
+            item.is_live !== true
+        );
+
+        res.json(filtered);
     } catch (err) {
+        console.error("❌ Error en get-posters:", err.message);
         res.status(500).json({ error: err.message });
+    }
+});
+
+// ENDPOINT: BUSCADOR EXTERNO (PELISPANDA)
+app.post("/api/admin/search-external", async (req, res) => {
+    const { query } = req.body;
+    if (!query) return res.status(400).json({ error: "Query de búsqueda requerida" });
+
+    // FORMATO EXACTO: /search?query=...
+    const targetUrl = `https://pelispanda.org/search?query=${encodeURIComponent(query)}`;
+    let browser = null;
+
+    try {
+        console.log(`🔍 [BUSCADOR] Navegando a: ${targetUrl}`);
+
+        browser = await chromium.launch({
+            headless: process.env.HEADLESS !== 'false',
+            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-blink-features=AutomationControlled']
+        });
+
+        const context = await browser.newContext({
+            userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            viewport: { width: 1280, height: 720 }
+        });
+
+        const page = await context.newPage();
+
+        // Bloqueo de publicidad
+        await page.route('**/*', (route) => {
+            const url = route.request().url();
+            if (url.includes('google') || url.includes('ads') || url.includes('analytics') || url.includes('facebook')) return route.abort();
+            route.continue();
+        });
+
+        await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+        await page.waitForTimeout(3000);
+
+        const items = await page.evaluate(() => {
+            const results = [];
+            const cards = document.querySelectorAll('a.card__cover, .card__title a, article a');
+
+            const seen = new Set();
+            cards.forEach(el => {
+                const href = el.getAttribute('href');
+                if (href && (href.includes('/pelicula/') || href.includes('/serie/')) && !seen.has(href)) {
+                    seen.add(href);
+
+                    let title = "";
+                    const card = el.closest('.card, article');
+                    const titleEl = card?.querySelector('.card__title, h3, .title');
+                    title = titleEl ? titleEl.innerText.trim() : "";
+
+                    if (!title) {
+                        const img = el.querySelector('img');
+                        title = img?.alt || href.split('/').filter(Boolean).pop()?.replace(/-/g, ' ').toUpperCase() || "TITULO";
+                    }
+
+                    results.push({
+                        title: title.toUpperCase(),
+                        url: href.startsWith('http') ? href : `https://pelispanda.org${href}`,
+                        type: href.includes('/serie/') ? 'Serie' : 'Película'
+                    });
+                }
+            });
+            return results;
+        });
+
+        console.log(`✅ [BUSCADOR] Encontrados ${items.length} resultados.`);
+        res.json({ success: true, items });
+
+    } catch (error) {
+        console.error("🚫 Error en search-external:", error.message);
+        res.status(500).json({ success: false, error: error.message });
+    } finally {
+        if (browser) await browser.close().catch(() => {});
+    }
+});
+
+// ENDPOINT: LISTAR ENLACES POR PÁGINA (PAGINACIÓN INTELIGENTE SECUENCIAL)
+app.post("/api/admin/list-page-links", async (req, res) => {
+    const { type, page } = req.body;
+
+    if (!type || !page) return res.status(400).json({ error: "Faltan parámetros" });
+
+    // Normalizar type para asegurar que las categorías terminen en /
+    let cleanType = type.trim();
+    if (cleanType.startsWith('category/') && !cleanType.endsWith('/')) {
+        cleanType += '/';
+    }
+
+    const targetUrl = `https://pelispanda.org/${cleanType}`;
+    const targetPageNum = parseInt(page);
+    let browser = null;
+
+    try {
+        console.log(`🚀 [EXPLORADOR] Abriendo ${targetUrl} para llegar a la página ${targetPageNum}...`);
+
+        browser = await chromium.launch({
+            headless: process.env.HEADLESS !== 'false',
+            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-blink-features=AutomationControlled']
+        });
+
+        const context = await browser.newContext({
+            userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            viewport: { width: 1280, height: 720 }
+        });
+
+        const pageObj = await context.newPage();
+
+        // No bloqueamos scripts, porque la paginación los necesita
+        await pageObj.route('**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2}', route => route.abort()).catch(() => {});
+        await pageObj.route('**/*ads*', route => route.abort()).catch(() => {});
+
+        // Siempre empezamos desde la página 1
+        await pageObj.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 35000 });
+        await pageObj.waitForTimeout(3000);
+
+        // --- LÓGICA DE ESCALAS DE PAGINACIÓN ---
+        if (targetPageNum > 1) {
+            console.log(`🖱️ Buscando la página ${targetPageNum} mediante clics secuenciales...`);
+            let lastClicked = 1;
+
+            while (true) {
+                // 1. Verificar si el botón exacto que buscamos ya apareció en pantalla
+                const exactBtn = pageObj.locator(`button.page-numbers`).filter({ hasText: new RegExp(`^${targetPageNum}$`) }).first();
+
+                if (await exactBtn.count() > 0) {
+                    await exactBtn.click();
+                    console.log(`✅ Clic final en la página objetivo ${targetPageNum}. Cargando catálogo...`);
+                    await pageObj.waitForTimeout(4000); // Esperar a que cargue el contenido de esa página
+                    break;
+                }
+
+                // 2. Si no está visible, leemos todos los números que SÍ están visibles
+                const buttons = await pageObj.$$eval('button.page-numbers', els =>
+                    els.map(el => parseInt(el.innerText)).filter(n => !isNaN(n))
+                );
+
+                // Buscamos candidatos: Números MENORES a mi meta, pero MAYORES al último clic
+                const candidates = buttons.filter(n => n < targetPageNum && n > lastClicked);
+
+                if (candidates.length === 0) {
+                    console.warn(`⚠️ Atascado en página ${lastClicked}. No se puede avanzar más.`);
+                    throw new Error(`La página ${targetPageNum} no se puede alcanzar.`);
+                }
+
+                // 3. Hacemos clic en el candidato más alto disponible (Ej: si quiero ir al 10, y veo el 4, clic al 4)
+                const maxVisible = Math.max(...candidates);
+                console.log(`Avanzando paso intermedio: Clic en página ${maxVisible}...`);
+
+                const stepBtn = pageObj.locator(`button.page-numbers`).filter({ hasText: new RegExp(`^${maxVisible}$`) }).first();
+                await stepBtn.click();
+                await pageObj.waitForTimeout(4000); // Esperar carga AJAX
+
+                // Actualizamos nuestro registro para la siguiente vuelta del bucle
+                lastClicked = maxVisible;
+            }
+        }
+
+        // Hacemos scroll para "despertar" el Lazy Load
+        await pageObj.evaluate(() => window.scrollTo(0, document.body.scrollHeight / 2));
+        await pageObj.waitForTimeout(1000);
+
+        // EXTRAEMOS LOS ENLACES
+        const items = await pageObj.evaluate((domain) => {
+            const results = [];
+            const cards = document.querySelectorAll('a.card__cover');
+
+            cards.forEach(card => {
+                const href = card.getAttribute('href');
+                if (href) {
+                    const urlCompleta = href.startsWith('http') ? href : domain + (href.startsWith('/') ? '' : '/') + href;
+                    let titulo = urlCompleta.split('/').filter(Boolean).pop().replace(/-/g, ' ').toUpperCase();
+
+                    if (urlCompleta.includes('/pelicula/') || urlCompleta.includes('/serie/')) {
+                        results.push({ title: titulo, url: urlCompleta });
+                    }
+                }
+            });
+            return results;
+        }, "https://pelispanda.org");
+
+        console.log(`✅ [EXPLORADOR] Encontrados ${items.length} resultados válidos en la página ${targetPageNum}`);
+        res.json({ success: true, items });
+
+    } catch (error) {
+        console.error("🚫 Error en list-page-links:", error.message);
+        res.status(500).json({ error: error.message });
+    } finally {
+        if (browser) await browser.close().catch(() => {});
     }
 });
 
@@ -2928,6 +3623,7 @@ setupCronTasks();
 
 // Llenado inicial inmediato
 ejecutarSincronizacionLocalMaster();
+// ejecutarSincronizacionCanalesArgentinos(); // DESACTIVADO: Ahora solo manual
 
 // ESCANEO DE DISCOS CADA 10 MINUTOS (DETECCIÓN AUTOMÁTICA)
 cron.schedule('*/10 * * * *', async () => {
@@ -2941,7 +3637,7 @@ cron.schedule('0 */2 * * *', async () => {
     try {
         await ejecutarSincronizacionCanales247();
         await ejecutarSincronizacionTvLibr3();
-        await ejecutarSincronizacionCanalesArgentinos();
+        // await ejecutarSincronizacionCanalesArgentinos(); // DESACTIVADO: Ahora solo manual
     } catch (e) { await registrarError(e, "Cron: Sincronización Canales 24/7 y Arg"); }
 });
 
@@ -2966,7 +3662,7 @@ cron.schedule('0 */6 * * *', async () => {
 
         const { data: vencidos } = await supabase.from('app_users').select('id, whatsapp, email').eq('days_remaining', 0).neq('bot_step', 'pago_solicitado');
         for (const user of vencidos || []) {
-            const msg = `*¡Tu prueba de CuevanaTV terminó!* 🍿🎬\n\n¿Qué te pareció la calidad? Si querés seguir disfrutando de todo el catálogo sin cortes, el abono mensual es de *$5000 ARS*.\n\n💳 *Alias:* 34339356 (Ezequiel Mazzera)\n\n¡No te pierdas los estrenos de hoy! Mandame el comprobante por acá y te lo activo al toque.`;
+            const msg = `*¡Tu prueba de CuevanaTV terminó!* 🍿🎬\n\n¿Qué te pareció la calidad? Si querés seguir disfrutando de todo el catálogo sin cortes, el abono mensual es de solo *$2000 ARS* (¡PROMO LIMITADA!).\n\n💳 *Alias:* 34339356 (Ezequiel Mazzera)\n\n¡No te pierdas los estrenos de hoy! Mandame el comprobante por acá y te lo activo al toque.`;
             await enviarMensajeConDelay(user.whatsapp, msg, user.email, 'pago_solicitado');
         }
     } catch (e) { await registrarError(e, "Cron: Embudo Automático"); }
@@ -3004,7 +3700,7 @@ client.on('message', async (msg) => {
         const personalNumber = '5491132664036@c.us';
 
         if (msg.body.toLowerCase().includes("quiero pagar el abono")) {
-            const paymentInfo = `*¡Excelente elección!* 🚀\n\nPara activar tu cuenta Premium, realizá la transferencia a estos datos:\n\n*Alias:* 34339356\n*Monto:* $5000\n\n*Importante:* Por favor, pasame la foto del comprobante por acá así te activo la cuenta de inmediato.`;
+            const paymentInfo = `*¡Excelente elección!* 🚀\n\nPara activar tu cuenta Premium con la PROMO, realizá la transferencia a estos datos:\n\n*Alias:* 34339356\n*Monto:* $2000\n\n*Importante:* Por favor, pasame la foto del comprobante por acá así te activo la cuenta de inmediato.`;
             await msg.reply(paymentInfo);
             return;
         }
@@ -3028,7 +3724,7 @@ client.on('message', async (msg) => {
 
         // CHAT CON IA (fetchIA)
         const systemPromptMsg = `Eres el asistente virtual de soporte de CuevanaTV.
-        Tu objetivo es ayudar a instalar la app y motivar a pagar el abono mensual de $5000 ARS.
+        Tu objetivo es ayudar a instalar la app y motivar a pagar el abono mensual de solo $2000 ARS (Precio de promoción).
         Responde de forma amable y directa.`;
 
         const aiResponse = await fetchIA(systemPromptMsg, msg.body);
@@ -3514,8 +4210,13 @@ app.post("/api/admin/generate-viral-copy", async (req, res) => {
         1. Estilo Relatable/Pattern Interrupt.
         2. Español Latino.
         3. Responde SOLO en formato JSON puro: {"hook": "...", "caption": "...", "hashtags": "#CuevanaTV #Viral ..."}.
-        4. Incluye siempre que descarguen la APK de CuevanaTV.
-        SIN MARKDOWN, SIN INTRODUCCIONES, SIN TEXTO EXTRA. SOLO EL JSON.`;
+        4. El CAPTION debe incluir obligatoriamente estas frases o ideas:
+           - "Baja la aplicacion a tu tv link en la bio"
+           - "www.cuevanatv.store"
+           - "probala gratis"
+           - Menciona que tenemos las mejores series y películas de Netflix, Apple+, Disney Plus y Amazon Prime.
+           - Menciona que tenemos las películas que están actualmente en el cine.
+        5. SIN MARKDOWN, SIN INTRODUCCIONES, SIN TEXTO EXTRA. SOLO EL JSON.`;
 
         const textResponse = await fetchIA(systemPrompt);
 
@@ -4043,9 +4744,51 @@ app.get("/api/admin/disk-inventory", async (req, res) => {
     }
 });
 
+// ====================== NUEVO: LIMPIADOR DE CATEGORÍAS PEGADAS ======================
+app.post("/api/admin/fix-concatenated-categories", async (req, res) => {
+    try {
+        console.log("🧹 Iniciando limpieza de categorías (Versión Ultra-Agresiva)...");
+        const { data: titles, error } = await supabase.from('titles').select('id, category');
+
+        if (error) throw error;
+        let fixedCount = 0;
+
+        for (const title of titles) {
+            if (!title.category) continue;
+
+            // SENIOR FIX: Solo procesar si parece una categoría concatenada (sin espacios y con mezcla de mayúsculas/minúsculas)
+            const isConcatenated = (title.category.indexOf(' ') === -1 && /[a-z]/.test(title.category) && /[A-Z]/.test(title.category));
+
+            if (!isConcatenated) continue;
+
+            const cleanCategory = title.category
+                .replace(/\n/g, ' ')
+                .replace(/,/g, ' ')
+                .replace(/([a-zñáéíóú])([A-ZÁÉÍÓÚ])/g, '$1 $2')
+                .split(' ')[0]
+                .trim();
+
+            if (cleanCategory !== title.category) {
+                console.log(`🔧 Corrigiendo: [${title.category.replace(/\n/g, '\\n')}] -> "${cleanCategory}"`);
+                await supabase.from('titles').update({ category: cleanCategory }).eq('id', title.id);
+                fixedCount++;
+            }
+        }
+
+        res.json({ success: true, fixedCount, message: `Se corrigieron ${fixedCount} títulos.` });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // Endpoints obsoletos eliminados por redundancia y riesgo de desorganización
 app.post("/api/admin/auto-fix-series-by-folders", (req, res) => res.status(410).json({ error: "Endpoint eliminado. Use integrity-scan-disk." }));
 app.post("/api/admin/full-integrity-repair", (req, res) => res.status(410).json({ error: "Endpoint eliminado por seguridad de datos." }));
+
+// =========================================================
+// SERVICIO DE ARCHIVOS ESTÁTICOS (APK Y CANALES)
+// =========================================================
+app.use("/apk", express.static("D:/pelis/apk"));
 
 app.listen(PORT, () => { console.log(`🚀 Servidor CuevanaTV Activo en puerto ${PORT}`); });
 
